@@ -96,7 +96,11 @@ export class HmacSha256 implements SigningAlgorithm {
   }
 
   async sign(data: Uint8Array): Promise<Uint8Array> {
-    const tag = await subtle().sign("HMAC", await this.#key, data);
+    const tag = await subtle().sign(
+      "HMAC",
+      await this.#key,
+      asArrayBufferView(data)
+    );
     return new Uint8Array(tag);
   }
 
@@ -105,7 +109,12 @@ export class HmacSha256 implements SigningAlgorithm {
       return false;
     }
     // WebCrypto's verify compares in constant time.
-    return subtle().verify("HMAC", await this.#key, signature, data);
+    return subtle().verify(
+      "HMAC",
+      await this.#key,
+      asArrayBufferView(signature),
+      asArrayBufferView(data)
+    );
   }
 }
 
@@ -122,4 +131,14 @@ function webCrypto(): Crypto {
 
 function subtle(): SubtleCrypto {
   return webCrypto().subtle;
+}
+
+/**
+ * WebCrypto only accepts views on a regular `ArrayBuffer` (not a `SharedArrayBuffer`).
+ * Copies only if necessary.
+ */
+function asArrayBufferView(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  return bytes.buffer instanceof ArrayBuffer
+    ? (bytes as Uint8Array<ArrayBuffer>)
+    : new Uint8Array(bytes);
 }
