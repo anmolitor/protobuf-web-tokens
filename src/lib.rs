@@ -3,37 +3,62 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
 use prost::Message;
 
 use base64::{engine::general_purpose, Engine as _};
 
 mod algorithm;
-#[cfg(test)]
+#[cfg(all(test, feature = "pem"))]
 mod jwt;
 
-pub use algorithm::{HmacSha256Key, KeyTooShort, SigningAlgorithm, VerificationAlgorithm};
+#[cfg(feature = "hmac")]
+pub use algorithm::{HmacSha256Key, KeyTooShort};
+pub use algorithm::{SigningAlgorithm, VerificationAlgorithm};
 
 mod proto {
     include!(concat!(env!("OUT_DIR"), "/pwt.rs"));
 }
+#[cfg(feature = "ed25519")]
 pub extern crate ed25519_dalek as ed25519;
 
 /// Signs (and verifies) PWTs.
 ///
-/// The signature algorithm is determined by the key type `K`. Defaults to Ed25519
-/// ([`ed25519::SigningKey`]). Use [`HmacSha256Key`] for symmetric, post-quantum secure HMAC-SHA256.
+/// The signature algorithm is determined by the key type `K`, which must implement
+/// [`SigningAlgorithm`]. With the `ed25519` feature, `K` defaults to [`ed25519::SigningKey`].
+/// With the `hmac` feature, use [`HmacSha256Key`] for symmetric, post-quantum secure HMAC-SHA256.
+#[cfg(feature = "ed25519")]
 #[derive(Clone)]
-pub struct Signer<K = SigningKey> {
+pub struct Signer<K = ed25519::SigningKey> {
+    key: K,
+}
+
+/// Signs (and verifies) PWTs.
+///
+/// The signature algorithm is determined by the key type `K`, which must implement
+/// [`SigningAlgorithm`].
+#[cfg(not(feature = "ed25519"))]
+#[derive(Clone)]
+pub struct Signer<K> {
     key: K,
 }
 
 /// Verifies and decodes PWTs.
 ///
-/// The signature algorithm is determined by the key type `K`. Defaults to Ed25519
-/// ([`ed25519::VerifyingKey`]). Use [`HmacSha256Key`] for symmetric HMAC-SHA256.
+/// The signature algorithm is determined by the key type `K`, which must implement
+/// [`VerificationAlgorithm`]. With the `ed25519` feature, `K` defaults to [`ed25519::VerifyingKey`].
+#[cfg(feature = "ed25519")]
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub struct Verifier<K = VerifyingKey> {
+pub struct Verifier<K = ed25519::VerifyingKey> {
+    key: K,
+}
+
+/// Verifies and decodes PWTs.
+///
+/// The signature algorithm is determined by the key type `K`, which must implement
+/// [`VerificationAlgorithm`].
+#[cfg(not(feature = "ed25519"))]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Verifier<K> {
     key: K,
 }
 
@@ -62,7 +87,7 @@ pub enum Error {
 
 impl<K: SigningAlgorithm> Signer<K> {
     /// Creates a new `Signer` from a signing key, e.g. an ed25519 `SigningKey` (private key)
-    /// or a [`HmacSha256Key`].
+    /// or an `HmacSha256Key`.
     pub fn new(key: K) -> Self {
         Signer { key }
     }
@@ -116,7 +141,7 @@ impl<K: SigningAlgorithm> Signer<K> {
 
 impl<K: VerificationAlgorithm> Verifier<K> {
     /// Creates a new `Verifier` from a verification key, e.g. an ed25519 `VerifyingKey`
-    /// or a [`HmacSha256Key`].
+    /// or an `HmacSha256Key`.
     pub fn new(key: K) -> Self {
         Self { key }
     }
@@ -277,7 +302,7 @@ impl Display for Error {
 
 impl std::error::Error for Error {}
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pem"))]
 mod tests {
     use std::time::{Duration, SystemTime};
 
@@ -296,10 +321,10 @@ mod tests {
         some_claim: String,
     }
 
-    fn init_signer() -> Signer {
+    pub(super) fn init_signer() -> Signer {
         let pem = std::fs::read("test_resources/private.pem").unwrap();
         let pem = String::from_utf8(pem).unwrap();
-        let key = SigningKey::from_pkcs8_pem(&pem).unwrap();
+        let key = ed25519::SigningKey::from_pkcs8_pem(&pem).unwrap();
         Signer { key }
     }
 
@@ -534,6 +559,62 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore] // generate only if specifically requested (with cargo test -- --ignored)
+    fn generate_fuzz_outputs() -> Result<(), Box<dyn std::error::Error>> {
+        use rand::distr::SampleString as _;
+        use rand_distr::Alphanumeric;
+
+        let pwt_signer = init_signer();
+        let mut fuzz_output = Vec::new();
+
+        for i in 1..100 {
+            let random_string = Alphanumeric.sample_string(&mut rand::rng(), i);
+            let pwt = pwt_signer.sign(
+                &proto::Simple {
+                    some_claim: random_string.clone(),
+                },
+                Duration::from_secs(500),
+            );
+            let pwt_bytes = pwt_signer.sign_to_bytes(
+                &proto::Simple {
+                    some_claim: random_string.clone(),
+                },
+                Duration::from_secs(500),
+            );
+            let data: TokenData<proto::Simple> = pwt_signer.as_verifier().verify(&pwt)?;
+            let timestamp = data
+                .valid_until
+                .duration_since(SystemTime::UNIX_EPOCH)?
+                .as_secs();
+            let json = serde_json::json!({
+                "input": random_string,
+                "output": pwt,
+                "output_binary": pwt_bytes,
+                "timestamp": timestamp
+            });
+            fuzz_output.push(json);
+        }
+        let file_contents = serde_json::to_string_pretty(&fuzz_output)?;
+        std::fs::create_dir_all("fuzz")?;
+        std::fs::write("fuzz/rust.json", file_contents)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "hmac"))]
+mod hmac_tests {
+    use std::time::Duration;
+
+    use base64::{engine::general_purpose, Engine as _};
+    use prost::Message;
+
+    use super::*;
+
+    mod proto {
+        include!(concat!(env!("OUT_DIR"), "/test.rs"));
+    }
+
     fn hmac_key() -> HmacSha256Key {
         let bytes: Vec<u8> = (0u8..32).collect();
         HmacSha256Key::new(&bytes).unwrap()
@@ -614,22 +695,6 @@ mod tests {
     }
 
     #[test]
-    fn hmac_rejects_ed25519_token_and_vice_versa() {
-        let ed_signer = init_signer();
-        let hmac_signer = Signer::new(hmac_key());
-        let ed_token = ed_signer.sign(&proto::Simple::default(), Duration::from_secs(5));
-        let hmac_token = hmac_signer.sign(&proto::Simple::default(), Duration::from_secs(5));
-        assert_eq!(
-            hmac_signer.as_verifier().verify::<proto::Simple>(&ed_token),
-            Err(Error::InvalidSignature)
-        );
-        assert_eq!(
-            ed_signer.as_verifier().verify::<proto::Simple>(&hmac_token),
-            Err(Error::InvalidSignature)
-        );
-    }
-
-    #[test]
     fn hmac_rejects_short_key() {
         assert_eq!(
             HmacSha256Key::new(&[0u8; 31]).unwrap_err(),
@@ -643,7 +708,7 @@ mod tests {
     #[test]
     fn hmac_matches_rfc4231_test_case_2() {
         // RFC 4231 test case 2 uses a short key, so check the underlying primitive directly.
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"Jefe").unwrap();
         mac.update(b"what do ya want for nothing?");
         let expected: [u8; 32] = [
@@ -677,45 +742,20 @@ mod tests {
         assert_eq!(decoded.claims.some_claim, "test contents");
     }
 
+    #[cfg(feature = "pem")]
     #[test]
-    #[ignore] // generate only if specifically requested (with cargo test -- --ignored)
-    fn generate_fuzz_outputs() -> Result<(), Box<dyn std::error::Error>> {
-        use rand::distr::SampleString as _;
-        use rand_distr::Alphanumeric;
-
-        let pwt_signer = init_signer();
-        let mut fuzz_output = Vec::new();
-
-        for i in 1..100 {
-            let random_string = Alphanumeric.sample_string(&mut rand::rng(), i);
-            let pwt = pwt_signer.sign(
-                &proto::Simple {
-                    some_claim: random_string.clone(),
-                },
-                Duration::from_secs(500),
-            );
-            let pwt_bytes = pwt_signer.sign_to_bytes(
-                &proto::Simple {
-                    some_claim: random_string.clone(),
-                },
-                Duration::from_secs(500),
-            );
-            let data: TokenData<proto::Simple> = pwt_signer.as_verifier().verify(&pwt)?;
-            let timestamp = data
-                .valid_until
-                .duration_since(SystemTime::UNIX_EPOCH)?
-                .as_secs();
-            let json = serde_json::json!({
-                "input": random_string,
-                "output": pwt,
-                "output_binary": pwt_bytes,
-                "timestamp": timestamp
-            });
-            fuzz_output.push(json);
-        }
-        let file_contents = serde_json::to_string_pretty(&fuzz_output)?;
-        std::fs::create_dir_all("fuzz")?;
-        std::fs::write("fuzz/rust.json", file_contents)?;
-        Ok(())
+    fn hmac_rejects_ed25519_token_and_vice_versa() {
+        let ed_signer = super::tests::init_signer();
+        let hmac_signer = Signer::new(hmac_key());
+        let ed_token = ed_signer.sign(&proto::Simple::default(), Duration::from_secs(5));
+        let hmac_token = hmac_signer.sign(&proto::Simple::default(), Duration::from_secs(5));
+        assert_eq!(
+            hmac_signer.as_verifier().verify::<proto::Simple>(&ed_token),
+            Err(Error::InvalidSignature)
+        );
+        assert_eq!(
+            ed_signer.as_verifier().verify::<proto::Simple>(&hmac_token),
+            Err(Error::InvalidSignature)
+        );
     }
 }

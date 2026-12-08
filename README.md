@@ -52,9 +52,22 @@ the `Signer`/`Verifier` is constructed with. This keeps tokens small and rules o
 - **HMAC-SHA256**: the same secret signs and verifies, so **every party that can verify tokens can also forge them**.
   Only use it when all verifying services are equally trusted, and never ship the secret to a browser.
   The secret must be at least 32 bytes from a cryptographically secure random source. Shorter secrets are rejected.
-  HMAC is also considerably faster (~1.7µs vs ~94µs for a sign + verify round trip in the Rust benchmark).
+  HMAC is also considerably faster (~0.8µs vs ~51µs for a sign + verify round trip in the Rust benchmark, `cargo bench --all-features`).
 
 ### Rust
+
+All algorithms are behind cargo features, and no feature is enabled by default, so you only pull in the
+cryptography you actually use. Without any feature the crate can still `decode` tokens.
+
+| Feature | Enables | Dependencies |
+|---------|---------|--------------|
+| `ed25519` | `Signer`/`Verifier` default to Ed25519 keys, re-export of `ed25519_dalek` as `protobuf_web_token::ed25519` | `ed25519-dalek` |
+| `pem` | Loading Ed25519 keys from PKCS#8 PEM/DER (implies `ed25519`) | `ed25519-dalek/pem` |
+| `hmac` | `HmacSha256Key` | `hmac`, `sha2` |
+
+```toml
+protobuf-web-token = { version = "0.8", features = ["hmac"] }
+```
 
 ```rust
 use protobuf_web_token::{HmacSha256Key, Signer};
@@ -65,7 +78,7 @@ let token = signer.sign(&claims, Duration::from_secs(300));
 let claims: MyClaims = signer.as_verifier().verify_and_check_expiry(&token)?;
 ```
 
-Ed25519 usage is unchanged (`Signer::new(signing_key)`). Custom algorithms can be plugged in by implementing the
+Ed25519 usage is unchanged (`Signer::new(signing_key)`), but requires the `ed25519` feature (and `pem` for PEM key loading). Custom algorithms can be plugged in by implementing the
 `SigningAlgorithm` and `VerificationAlgorithm` traits.
 
 ### TypeScript

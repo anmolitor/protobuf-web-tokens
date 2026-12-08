@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use std::hint::black_box;
+
+use criterion::{criterion_group, criterion_main, Criterion};
 use prost::Message;
 use protobuf_web_token::{self, HmacSha256Key, Signer, SigningAlgorithm};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};

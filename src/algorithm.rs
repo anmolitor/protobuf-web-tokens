@@ -4,10 +4,14 @@
 //! a [`crate::Signer`] or [`crate::Verifier`] is constructed with. This prevents algorithm
 //! confusion attacks (as known from JWT's `alg` header).
 
+#[cfg(feature = "hmac")]
 use std::fmt::{self, Debug, Display};
 
+#[cfg(feature = "ed25519")]
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
-use hmac::{Hmac, Mac};
+#[cfg(feature = "hmac")]
+use hmac::{Hmac, KeyInit, Mac};
+#[cfg(feature = "hmac")]
 use sha2::Sha256;
 
 use crate::Error;
@@ -34,6 +38,7 @@ pub trait VerificationAlgorithm {
     fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), Error>;
 }
 
+#[cfg(feature = "ed25519")]
 impl SigningAlgorithm for SigningKey {
     type Verifier = VerifyingKey;
 
@@ -46,6 +51,7 @@ impl SigningAlgorithm for SigningKey {
     }
 }
 
+#[cfg(feature = "ed25519")]
 impl VerificationAlgorithm for VerifyingKey {
     fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), Error> {
         let signature = Signature::from_slice(signature).map_err(|_| Error::InvalidSignature)?;
@@ -54,6 +60,7 @@ impl VerificationAlgorithm for VerifyingKey {
     }
 }
 
+#[cfg(feature = "hmac")]
 /// Symmetric HMAC-SHA256 key.
 ///
 /// The same key is used for signing and verifying, so every party able to verify tokens
@@ -67,9 +74,11 @@ pub struct HmacSha256Key {
     mac: Hmac<Sha256>,
 }
 
+#[cfg(feature = "hmac")]
 /// Length of an HMAC-SHA256 tag in bytes.
 const HMAC_SHA256_TAG_LEN: usize = 32;
 
+#[cfg(feature = "hmac")]
 impl HmacSha256Key {
     /// Minimum accepted key length in bytes.
     pub const MIN_KEY_LEN: usize = 32;
@@ -90,12 +99,14 @@ impl HmacSha256Key {
     }
 }
 
+#[cfg(feature = "hmac")]
 impl Debug for HmacSha256Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("HmacSha256Key(<redacted>)")
     }
 }
 
+#[cfg(feature = "hmac")]
 impl SigningAlgorithm for HmacSha256Key {
     type Verifier = HmacSha256Key;
 
@@ -113,6 +124,7 @@ impl SigningAlgorithm for HmacSha256Key {
     }
 }
 
+#[cfg(feature = "hmac")]
 impl VerificationAlgorithm for HmacSha256Key {
     fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), Error> {
         if signature.len() != HMAC_SHA256_TAG_LEN {
@@ -127,6 +139,7 @@ impl VerificationAlgorithm for HmacSha256Key {
     }
 }
 
+#[cfg(feature = "hmac")]
 /// Error returned when constructing a symmetric key from too few bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyTooShort {
@@ -134,6 +147,7 @@ pub struct KeyTooShort {
     pub minimum: usize,
 }
 
+#[cfg(feature = "hmac")]
 impl Display for KeyTooShort {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -144,4 +158,5 @@ impl Display for KeyTooShort {
     }
 }
 
+#[cfg(feature = "hmac")]
 impl std::error::Error for KeyTooShort {}
