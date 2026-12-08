@@ -36,5 +36,53 @@ Then the authorization server can use the `sign` method to sign an object which 
 
 ## Supported Encryption Algorithms
 
-Right now we only support Ed25519.
-Therefore, the token does not need to include information which verification algorithm needs to be used, which also helps to reduce the size a bit more.
+| Algorithm | Kind | Signature size | Post-quantum secure | Rust key type | TypeScript |
+|-----------|------|----------------|---------------------|---------------|------------|
+| Ed25519 (default) | asymmetric | 64 bytes | no | `ed25519::SigningKey` / `ed25519::VerifyingKey` | `KeyPair` / public key `Uint8Array` (needs `@noble/ed25519`) |
+| HMAC-SHA256 | symmetric | 32 bytes | yes (≥ 32 byte random key) | `HmacSha256Key` | `new HmacSha256(secret)` (WebCrypto, no extra dependency) |
+
+The token does **not** include information about which algorithm was used. The algorithm is determined solely by the key
+the `Signer`/`Verifier` is constructed with. This keeps tokens small and rules out algorithm confusion attacks
+(such as JWT's `alg: none` or HS256/RS256 key swapping).
+
+### Choosing an algorithm
+
+- **Ed25519**: only the authorization server holds the private key; every other party can verify but not create tokens.
+  Not secure against a future large-scale quantum computer.
+- **HMAC-SHA256**: the same secret signs and verifies, so **every party that can verify tokens can also forge them**.
+  Only use it when all verifying services are equally trusted, and never ship the secret to a browser.
+  The secret must be at least 32 bytes from a cryptographically secure random source. Shorter secrets are rejected.
+  HMAC is also considerably faster (~1.7µs vs ~94µs for a sign + verify round trip in the Rust benchmark).
+
+### Rust
+
+```rust
+use protobuf_web_token::{HmacSha256Key, Signer};
+
+let key = HmacSha256Key::new(&secret_bytes)?; // secret_bytes: >= 32 random bytes
+let signer = Signer::new(key);
+let token = signer.sign(&claims, Duration::from_secs(300));
+let claims: MyClaims = signer.as_verifier().verify_and_check_expiry(&token)?;
+```
+
+Ed25519 usage is unchanged (`Signer::new(signing_key)`). Custom algorithms can be plugged in by implementing the
+`SigningAlgorithm` and `VerificationAlgorithm` traits.
+
+### TypeScript
+
+```ts
+import { HmacSha256, Signer, Verifier } from "protobuf-web-token";
+
+const secret = HmacSha256.generateSecret(); // or load your 32+ byte secret
+const signer = new Signer(MyClaims, new HmacSha256(secret));
+const token = await signer.sign(claims, 300_000);
+const verified = await new Verifier(MyClaims, new HmacSha256(secret)).verifyAndCheckExpiry(token);
+```
+
+Ed25519 usage is unchanged (`new Signer(codec, keyPair)`, `new Verifier(codec, publicKey)`).
+
+The TypeScript library works in browsers and Node.js:
+- HMAC uses the WebCrypto API (`globalThis.crypto.subtle`), which is available in Node.js >= 19 and in browsers in
+  secure contexts (https or localhost).
+- Ed25519 needs the optional peer dependency `@noble/ed25519`, which is ESM-only. The CommonJS build loads it lazily,
+  which works with bundlers and with Node.js versions that support `require()` of ES modules (20.19+ / 22.12+).

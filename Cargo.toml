@@ -19,6 +19,8 @@ categories = ["authentication", "encoding"]
 [lib]
 
 [dependencies]
+hmac = "0.12.1"
+sha2 = "0.10.9"
 prost = "0.14.1"
 ed25519-dalek = { version = "2.2.0", features = ["pem"] }
 base64 = "0.22"

@@ -2,12 +2,12 @@ use std::time::Duration;
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use prost::Message;
-use protobuf_web_token::{self, Signer};
+use protobuf_web_token::{self, HmacSha256Key, Signer, SigningAlgorithm};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 #[path = "../src/jwt.rs"]
 mod jwt;
 
-fn pwt_round_trip<T: Message + Default>(signer: &Signer, value: T) {
+fn pwt_round_trip<T: Message + Default, K: SigningAlgorithm>(signer: &Signer<K>, value: T) {
     let token = signer.sign(&value, Duration::from_secs(100));
     signer.as_verifier().verify::<T>(&token).unwrap();
 }
@@ -20,12 +20,23 @@ fn jwt_round_trip<T: Serialize + DeserializeOwned>(signer: &jwt::JwtSigner, clai
 #[cfg(test)]
 fn criterion_benchmark(c: &mut Criterion) {
     let signer = init_pwt_signer();
+    let hmac_signer = Signer::new(HmacSha256Key::new(&[42u8; 32]).unwrap());
     let jwt_signer = jwt::init_jwt_signer();
     let mut small_data_group = c.benchmark_group("small data");
     small_data_group.bench_function("pwt_round_trip", |b| {
         b.iter(|| {
             pwt_round_trip(
                 &signer,
+                black_box(proto::Simple {
+                    some_claim: "test".to_string(),
+                }),
+            )
+        })
+    });
+    small_data_group.bench_function("pwt_hmac_round_trip", |b| {
+        b.iter(|| {
+            pwt_round_trip(
+                &hmac_signer,
                 black_box(proto::Simple {
                     some_claim: "test".to_string(),
                 }),

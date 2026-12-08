@@ -2,13 +2,9 @@ import assert from "node:assert";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import rustFuzz from "../fuzz/rust.json";
-import { Decoder, Signer, Verifier } from "../src/index";
+import { Decoder, HmacSha256, Signer, Verifier } from "../src/index";
 import { pemToKeyPair } from "./pem-to-key";
 import { Simple } from "./test_resources/test";
-import crypto from "node:crypto";
-import * as ed25519 from "@noble/ed25519";
-
-globalThis.crypto = crypto as any;
 
 describe("pwt", async () => {
   const pem = readFileSync("test_resources/private.pem", {
@@ -59,6 +55,74 @@ describe("pwt", async () => {
       assert.strictEqual(claims.someClaim, input);
       const validUntilInSeconds = Math.floor(validUntil!.getTime() / 1000);
       assert.strictEqual(validUntilInSeconds, timestamp);
+    });
+  });
+
+  describe("hmac-sha256", () => {
+    // Same key and token as the Rust test `hmac_cross_language_test_vector`.
+    const secret = new Uint8Array(Array.from({ length: 32 }, (_, i) => i));
+    const testVector =
+      "CgsImpnrqQYQgNrECRIPEg10ZXN0IGNvbnRlbnRz.KEUxuiEq3PcGfuOadnTGE19rhd_bjfNVvn9YB8Q0Ua8";
+
+    it("verifies the cross-language test vector", async () => {
+      const verifier = new Verifier(Simple, new HmacSha256(secret));
+      const { claims, validUntil } = await verifier.verify(testVector);
+      assert.strictEqual(claims.someClaim, "test contents");
+      assert.strictEqual(validUntil.getTime(), 1698352282020);
+    });
+
+    it("produces the same signature as the Rust implementation", async () => {
+      const [data, signature] = testVector.split(".");
+      const tag = await new HmacSha256(secret).sign(
+        Buffer.from(data, "base64url")
+      );
+      assert.strictEqual(Buffer.from(tag).toString("base64url"), signature);
+    });
+
+    it("can verify its own tokens", async () => {
+      const signer = new Signer(Simple, new HmacSha256(secret));
+      const token = await signer.sign({ someClaim: "abc" }, 1000);
+      const claims = await signer.verifyAndCheckExpiry(token);
+      assert.strictEqual(claims.someClaim, "abc");
+      const signature = Buffer.from(token.split(".")[1], "base64url");
+      assert.strictEqual(signature.length, 32);
+    });
+
+    it("can sign to bytes", async () => {
+      const signer = new Signer(Simple, new HmacSha256(secret));
+      const bytes = await signer.signToBytes({ someClaim: "abc" }, 1000);
+      assert.ok(bytes.length > 32);
+    });
+
+    it("rejects tokens signed with another key", async () => {
+      const signer = new Signer(
+        Simple,
+        new HmacSha256(HmacSha256.generateSecret())
+      );
+      const token = await signer.sign({ someClaim: "abc" }, 1000);
+      const verifier = new Verifier(Simple, new HmacSha256(secret));
+      await assert.rejects(() => verifier.verify(token), /Invalid signature/);
+    });
+
+    it("rejects tampered tokens", async () => {
+      const signer = new Signer(Simple, new HmacSha256(secret));
+      const original = await signer.sign({ someClaim: "user" }, 1000);
+      const tampered = await signer.sign({ someClaim: "admin" }, 1000);
+      const forged = tampered.split(".")[0] + "." + original.split(".")[1];
+      await assert.rejects(() => signer.verify(forged), /Invalid signature/);
+    });
+
+    it("rejects Ed25519 tokens", async () => {
+      const edToken = await new Signer(Simple, keyPair).sign(
+        { someClaim: "abc" },
+        1000
+      );
+      const verifier = new Verifier(Simple, new HmacSha256(secret));
+      await assert.rejects(() => verifier.verify(edToken), /Invalid signature/);
+    });
+
+    it("rejects keys shorter than 32 bytes", () => {
+      assert.throws(() => new HmacSha256(new Uint8Array(31)), /too short/);
     });
   });
 });

@@ -3,27 +3,38 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use prost::Message;
 
 use base64::{engine::general_purpose, Engine as _};
 
+mod algorithm;
 #[cfg(test)]
 mod jwt;
+
+pub use algorithm::{HmacSha256Key, KeyTooShort, SigningAlgorithm, VerificationAlgorithm};
 
 mod proto {
     include!(concat!(env!("OUT_DIR"), "/pwt.rs"));
 }
 pub extern crate ed25519_dalek as ed25519;
 
+/// Signs (and verifies) PWTs.
+///
+/// The signature algorithm is determined by the key type `K`. Defaults to Ed25519
+/// ([`ed25519::SigningKey`]). Use [`HmacSha256Key`] for symmetric, post-quantum secure HMAC-SHA256.
 #[derive(Clone)]
-pub struct Signer {
-    key: SigningKey,
+pub struct Signer<K = SigningKey> {
+    key: K,
 }
 
+/// Verifies and decodes PWTs.
+///
+/// The signature algorithm is determined by the key type `K`. Defaults to Ed25519
+/// ([`ed25519::VerifyingKey`]). Use [`HmacSha256Key`] for symmetric HMAC-SHA256.
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub struct Verifier {
-    key: VerifyingKey,
+pub struct Verifier<K = VerifyingKey> {
+    key: K,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,16 +60,19 @@ pub enum Error {
     TokenExpired,
 }
 
-impl Signer {
-    /// Creates a new `Signer` from an ed25519 `SigningKey` (private key)
-    pub fn new(key: SigningKey) -> Self {
+impl<K: SigningAlgorithm> Signer<K> {
+    /// Creates a new `Signer` from a signing key, e.g. an ed25519 `SigningKey` (private key)
+    /// or a [`HmacSha256Key`].
+    pub fn new(key: K) -> Self {
         Signer { key }
     }
 
-    /// Creates a `Verifier` which can decode and verify PWT but can not sign them
-    pub fn as_verifier(&self) -> Verifier {
+    /// Creates a `Verifier` which can decode and verify PWT.
+    /// For asymmetric algorithms (Ed25519) the verifier can not sign tokens.
+    /// For symmetric algorithms (HMAC) the verifier holds the same secret key.
+    pub fn as_verifier(&self) -> Verifier<K::Verifier> {
         Verifier {
-            key: self.key.verifying_key(),
+            key: self.key.verifier(),
         }
     }
 
@@ -78,7 +92,7 @@ impl Signer {
         let signature = self.key.sign(&bytes);
         proto::SignedToken {
             data: bytes,
-            signature: signature.to_bytes().to_vec(),
+            signature,
         }
         .encode_to_vec()
     }
@@ -95,14 +109,15 @@ impl Signer {
         let bytes = proto_token.encode_to_vec();
         let signature = self.key.sign(&bytes);
         let base64 = general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
-        let signature = general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes());
+        let signature = general_purpose::URL_SAFE_NO_PAD.encode(signature);
         (base64, signature)
     }
 }
 
-impl Verifier {
-    /// Creates a new `Verifier` from an ed25519 VerifyingKey
-    pub fn new(key: VerifyingKey) -> Self {
+impl<K: VerificationAlgorithm> Verifier<K> {
+    /// Creates a new `Verifier` from a verification key, e.g. an ed25519 `VerifyingKey`
+    /// or a [`HmacSha256Key`].
+    pub fn new(key: K) -> Self {
         Self { key }
     }
 
@@ -113,34 +128,15 @@ impl Verifier {
         let (claims, signature) = parse_token(token)?;
         let bytes = claims.to_bytes()?;
         self.verify_signature(&bytes, &signature)?;
-
-        let token_data = bytes.decode_metadata()?;
-        let claims =
-            CLAIMS::decode(token_data.claims.as_slice()).map_err(|_| Error::ProtobufDecodeError)?;
-        Ok(TokenData {
-            valid_until: token_data.valid_until,
-            claims,
-        })
+        decode_claims(bytes)
     }
 
     pub fn verify_bytes<CLAIMS: Message + Default>(
         &self,
         token: &[u8],
     ) -> Result<TokenData<CLAIMS>, Error> {
-        let proto::SignedToken { data, signature } =
-            proto::SignedToken::decode(token).map_err(|_| Error::ProtobufDecodeError)?;
-        let signature = Signature::from_slice(&signature).map_err(|_| Error::InvalidSignature)?;
-        self.key
-            .verify(&data, &signature)
-            .map_err(|_| Error::SignatureMismatch)?;
-
-        let token_data = BytesClaims(data).decode_metadata()?;
-        let claims =
-            CLAIMS::decode(token_data.claims.as_slice()).map_err(|_| Error::ProtobufDecodeError)?;
-        Ok(TokenData {
-            valid_until: token_data.valid_until,
-            claims,
-        })
+        let bytes = self.verify_signed_token_bytes(token)?;
+        decode_claims(bytes)
     }
 
     pub fn verify_and_check_expiry<CLAIMS: Message + Default>(
@@ -150,36 +146,22 @@ impl Verifier {
         let (claims, signature) = parse_token(token)?;
         let bytes = claims.to_bytes()?;
         self.verify_signature(&bytes, &signature)?;
-
-        let token_data = bytes.decode_metadata()?;
-
-        let now = SystemTime::now();
-        if now > token_data.valid_until {
-            return Result::Err(Error::TokenExpired);
-        }
-
-        CLAIMS::decode(token_data.claims.as_slice()).map_err(|_| Error::ProtobufDecodeError)
+        decode_claims_and_check_expiry(bytes)
     }
 
     pub fn verify_bytes_and_check_expiry<CLAIMS: Message + Default>(
         &self,
         token: &[u8],
     ) -> Result<CLAIMS, Error> {
+        let bytes = self.verify_signed_token_bytes(token)?;
+        decode_claims_and_check_expiry(bytes)
+    }
+
+    fn verify_signed_token_bytes(&self, token: &[u8]) -> Result<BytesClaims, Error> {
         let proto::SignedToken { data, signature } =
             proto::SignedToken::decode(token).map_err(|_| Error::ProtobufDecodeError)?;
-        let signature = Signature::from_slice(&signature).map_err(|_| Error::InvalidSignature)?;
-        self.key
-            .verify(&data, &signature)
-            .map_err(|_| Error::SignatureMismatch)?;
-
-        let token_data = BytesClaims(data).decode_metadata()?;
-
-        let now = SystemTime::now();
-        if now > token_data.valid_until {
-            return Result::Err(Error::TokenExpired);
-        }
-
-        CLAIMS::decode(token_data.claims.as_slice()).map_err(|_| Error::ProtobufDecodeError)
+        self.key.verify(&data, &signature)?;
+        Ok(BytesClaims(data))
     }
 
     fn verify_signature(
@@ -190,14 +172,30 @@ impl Verifier {
         let signature = general_purpose::URL_SAFE_NO_PAD
             .decode(signature.0)
             .map_err(|_| Error::InvalidBase64)?;
-        let signature =
-            Signature::from_slice(signature.as_slice()).map_err(|_| Error::InvalidSignature)?;
-
-        self.key
-            .verify(&bytes.0, &signature)
-            .map_err(|_| Error::SignatureMismatch)?;
-        Ok(())
+        self.key.verify(&bytes.0, &signature)
     }
+}
+
+fn decode_claims<CLAIMS: Message + Default>(
+    bytes: BytesClaims,
+) -> Result<TokenData<CLAIMS>, Error> {
+    let token_data = bytes.decode_metadata()?;
+    let claims =
+        CLAIMS::decode(token_data.claims.as_slice()).map_err(|_| Error::ProtobufDecodeError)?;
+    Ok(TokenData {
+        valid_until: token_data.valid_until,
+        claims,
+    })
+}
+
+fn decode_claims_and_check_expiry<CLAIMS: Message + Default>(
+    bytes: BytesClaims,
+) -> Result<CLAIMS, Error> {
+    let token_data = bytes.decode_metadata()?;
+    if SystemTime::now() > token_data.valid_until {
+        return Err(Error::TokenExpired);
+    }
+    CLAIMS::decode(token_data.claims.as_slice()).map_err(|_| Error::ProtobufDecodeError)
 }
 
 impl<'a> Base64Claims<'a> {
@@ -261,7 +259,7 @@ impl Display for Error {
                 "A part of the token was not valid base64 (A-Z, a-z, 0-9, -, _, no padding)",
             ),
             Error::InvalidSignature => {
-                f.write_str("The signature is not a valid Ed25519 signature")
+                f.write_str("The signature is not a valid signature for the configured algorithm")
             }
             Error::SignatureMismatch => f.write_str(
                 "The signature does not match the given data (probably the token was manipulated)",
@@ -375,7 +373,7 @@ mod tests {
         );
 
         let data = proto_token.encode_to_vec();
-        let signature = pwt_signer.key.sign(&data);
+        let signature = SigningAlgorithm::sign(&pwt_signer.key, &data);
         let other_proto_token = pwt_signer.create_proto_token(
             &proto::Simple {
                 some_claim: "tampered contents".to_string(),
@@ -386,7 +384,7 @@ mod tests {
 
         let tampered_token = super::proto::SignedToken {
             data: other_data,
-            signature: signature.to_bytes().to_vec(),
+            signature,
         }
         .encode_to_vec();
 
@@ -534,6 +532,149 @@ mod tests {
             pwt_len * 2.0 < jwt_len,
             "{pwt} was not small enough in comparison to {jwt}"
         );
+    }
+
+    fn hmac_key() -> HmacSha256Key {
+        let bytes: Vec<u8> = (0u8..32).collect();
+        HmacSha256Key::new(&bytes).unwrap()
+    }
+
+    /// Fixed token shared with the TypeScript test suite to ensure both implementations agree.
+    const HMAC_TEST_VECTOR: &str =
+        "CgsImpnrqQYQgNrECRIPEg10ZXN0IGNvbnRlbnRz.KEUxuiEq3PcGfuOadnTGE19rhd_bjfNVvn9YB8Q0Ua8";
+
+    #[test]
+    fn hmac_happy_case() {
+        let signer = Signer::new(hmac_key());
+        let simple = proto::Simple {
+            some_claim: "testabcd".to_string(),
+        };
+        let pwt = signer.sign(&simple, Duration::from_secs(5));
+        assert_eq!(
+            signer
+                .as_verifier()
+                .verify_and_check_expiry::<proto::Simple>(&pwt),
+            Ok(simple.clone())
+        );
+        let pwt_bytes = signer.sign_to_bytes(&simple, Duration::from_secs(5));
+        assert_eq!(
+            signer
+                .as_verifier()
+                .verify_bytes_and_check_expiry::<proto::Simple>(&pwt_bytes),
+            Ok(simple)
+        );
+    }
+
+    #[test]
+    fn hmac_signature_is_32_bytes() {
+        let signer = Signer::new(hmac_key());
+        let pwt = signer.sign(&proto::Simple::default(), Duration::from_secs(5));
+        let (_, signature) = pwt.split_once('.').unwrap();
+        assert_eq!(
+            general_purpose::URL_SAFE_NO_PAD
+                .decode(signature)
+                .unwrap()
+                .len(),
+            32
+        );
+    }
+
+    #[test]
+    fn hmac_rejects_wrong_key() {
+        let signer = Signer::new(hmac_key());
+        let other = Verifier::new(HmacSha256Key::new(&[7u8; 32]).unwrap());
+        let pwt = signer.sign(&proto::Simple::default(), Duration::from_secs(5));
+        assert_eq!(
+            other.verify::<proto::Simple>(&pwt),
+            Err(Error::SignatureMismatch)
+        );
+    }
+
+    #[test]
+    fn hmac_rejects_tampering() {
+        let signer = Signer::new(hmac_key());
+        let token = |claim: &str| {
+            signer.sign(
+                &proto::Simple {
+                    some_claim: claim.to_string(),
+                },
+                Duration::from_secs(5),
+            )
+        };
+        let original = token("test contents");
+        let tampered = token("tampered contents");
+        let (_, signature) = original.split_once('.').unwrap();
+        let (data, _) = tampered.split_once('.').unwrap();
+        assert_eq!(
+            signer
+                .as_verifier()
+                .verify::<proto::Simple>(&format!("{data}.{signature}")),
+            Err(Error::SignatureMismatch)
+        );
+    }
+
+    #[test]
+    fn hmac_rejects_ed25519_token_and_vice_versa() {
+        let ed_signer = init_signer();
+        let hmac_signer = Signer::new(hmac_key());
+        let ed_token = ed_signer.sign(&proto::Simple::default(), Duration::from_secs(5));
+        let hmac_token = hmac_signer.sign(&proto::Simple::default(), Duration::from_secs(5));
+        assert_eq!(
+            hmac_signer.as_verifier().verify::<proto::Simple>(&ed_token),
+            Err(Error::InvalidSignature)
+        );
+        assert_eq!(
+            ed_signer.as_verifier().verify::<proto::Simple>(&hmac_token),
+            Err(Error::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn hmac_rejects_short_key() {
+        assert_eq!(
+            HmacSha256Key::new(&[0u8; 31]).unwrap_err(),
+            KeyTooShort {
+                actual: 31,
+                minimum: 32
+            }
+        );
+    }
+
+    #[test]
+    fn hmac_matches_rfc4231_test_case_2() {
+        // RFC 4231 test case 2 uses a short key, so check the underlying primitive directly.
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"Jefe").unwrap();
+        mac.update(b"what do ya want for nothing?");
+        let expected: [u8; 32] = [
+            0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+            0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+            0x64, 0xec, 0x38, 0x43,
+        ];
+        assert_eq!(mac.finalize().into_bytes().as_slice(), &expected);
+    }
+
+    #[test]
+    fn hmac_cross_language_test_vector() {
+        let signer = Signer::new(hmac_key());
+        let proto_token = super::proto::Token {
+            valid_until: Some(prost_types::Timestamp {
+                seconds: 1698352282,
+                nanos: 20_000_000,
+            }),
+            claims: proto::Simple {
+                some_claim: "test contents".to_string(),
+            }
+            .encode_to_vec(),
+        };
+        let (data, signature) = signer.sign_proto_token(&proto_token);
+        let token = format!("{data}.{signature}");
+        assert_eq!(token, HMAC_TEST_VECTOR);
+        let decoded = signer
+            .as_verifier()
+            .verify::<proto::Simple>(&token)
+            .unwrap();
+        assert_eq!(decoded.claims.some_claim, "test contents");
     }
 
     #[test]
